@@ -1,0 +1,182 @@
+# Shared CI baseline for pnpm repos: install, blocking checks, warn-only checks, secret scan, dependency scan.
+# Call it from a repo workflow (see README.md). One job, so a run pays for one runner start.
+name: node-ci
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: Runner as JSON, for example '"ubuntu-latest"' or '{"group":"mac-mini","labels":["mac-mini"]}'.
+        type: string
+        default: '"ubuntu-latest"'
+      node-version:
+        description: Node version for actions/setup-node.
+        type: string
+        default: "26"
+      checks:
+        description: Blocking package.json scripts, space separated. A script the repo does not define is skipped.
+        type: string
+        default: typecheck lint test
+      warn-checks:
+        description: Warn-only package.json scripts, space separated. Failures annotate the run but do not fail it.
+        type: string
+        default: knip depcruise
+      affected:
+        description: Run the blocking checks through `turbo run --affected` (Turborepo repos).
+        type: boolean
+        default: false
+      scans-blocking:
+        description: Fail the run on secret or dependency findings. Starts false (warn mode).
+        type: boolean
+        default: false
+      budget-minutes:
+        description: CI duration budget. A longer run gets a warning annotation.
+        type: number
+        default: 5
+
+permissions:
+  contents: read
+
+env:
+  # renovate: datasource=github-releases depName=betterleaks/betterleaks
+  BETTERLEAKS_VERSION: 1.10.1
+  BETTERLEAKS_SHA256_X64: c174b42d7aa60caf58c0c3e555c0e4bed01fe6b0d99a412bce777b5af4ce913e
+  BETTERLEAKS_SHA256_ARM64: 62a63199f9f61a6b5e5a6f58f048493db20fbc8c770014f4d903a4d97886e1bf
+  # renovate: datasource=github-releases depName=google/osv-scanner
+  OSV_SCANNER_VERSION: 2.7.1
+  OSV_SCANNER_SHA256_AMD64: fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
+  OSV_SCANNER_SHA256_ARM64: 983d22fbad9724514e3fcc6acc83b5fa64c5ffa6b0d9f510028f22c1b223ff81
+
+jobs:
+  ci:
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 30
+    steps:
+      - name: Record start time
+        run: echo "CI_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve diff base
+        id: base
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          base=""
+          if [ "$EVENT" = "pull_request" ] && [ -n "$BASE_REF" ]; then
+            base="origin/$BASE_REF"
+          elif [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] \
+            && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            base="$BEFORE"
+          fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "Diff base: ${base:-<none, full scan>}"
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: pnpm
+
+      - name: Restore Turborepo cache
+        if: ${{ hashFiles('turbo.json') != '' }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .turbo/cache
+          key: turbo-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: turbo-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Blocking checks
+        env:
+          CHECKS: ${{ inputs.checks }}
+          AFFECTED: ${{ inputs.affected }}
+          TURBO_SCM_BASE: ${{ steps.base.outputs.base }}
+        run: |
+          set -u
+          has_script() { node -e 'process.exit(require("./package.json").scripts?.[process.argv[1]] ? 0 : 1)' "$1"; }
+          if [ -z "$CHECKS" ]; then echo "No blocking checks configured."; exit 0; fi
+          if [ "$AFFECTED" = "true" ]; then
+            if [ -z "$TURBO_SCM_BASE" ]; then unset TURBO_SCM_BASE; fi
+            # shellcheck disable=SC2086
+            pnpm exec turbo run $CHECKS --affected --cache-dir=.turbo/cache
+            exit $?
+          fi
+          for s in $CHECKS; do
+            if has_script "$s"; then echo "::group::pnpm run $s"; pnpm run "$s"; rc=$?; echo "::endgroup::"; [ $rc -eq 0 ] || exit $rc
+            else echo "Skip $s: no such script."; fi
+          done
+
+      - name: Warn-only checks
+        env:
+          CHECKS: ${{ inputs.warn-checks }}
+        run: |
+          has_script() { node -e 'process.exit(require("./package.json").scripts?.[process.argv[1]] ? 0 : 1)' "$1"; }
+          for s in $CHECKS; do
+            if ! has_script "$s"; then echo "Skip $s: no such script."; continue; fi
+            echo "::group::pnpm run $s"
+            if pnpm run "$s"; then echo "::endgroup::"
+            else echo "::endgroup::"; echo "::warning title=$s (warn mode)::pnpm run $s failed. It does not block yet."; fi
+          done
+
+      - name: Install scanners
+        run: |
+          set -eu
+          case "$(uname -m)" in
+            x86_64) bl_arch=x64; bl_sum=$BETTERLEAKS_SHA256_X64; osv_arch=amd64; osv_sum=$OSV_SCANNER_SHA256_AMD64 ;;
+            aarch64|arm64) bl_arch=arm64; bl_sum=$BETTERLEAKS_SHA256_ARM64; osv_arch=arm64; osv_sum=$OSV_SCANNER_SHA256_ARM64 ;;
+            *) echo "Unsupported arch $(uname -m)"; exit 1 ;;
+          esac
+          bin="$RUNNER_TEMP/scanners"; mkdir -p "$bin"
+          tgz="$RUNNER_TEMP/betterleaks.tar.gz"
+          curl -fsSL -o "$tgz" "https://github.com/betterleaks/betterleaks/releases/download/v${BETTERLEAKS_VERSION}/betterleaks_${BETTERLEAKS_VERSION}_linux_${bl_arch}.tar.gz"
+          echo "$bl_sum  $tgz" | sha256sum -c -
+          tar -xzf "$tgz" -C "$bin" betterleaks
+          curl -fsSL -o "$bin/osv-scanner" "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_${osv_arch}"
+          echo "$osv_sum  $bin/osv-scanner" | sha256sum -c -
+          chmod +x "$bin/betterleaks" "$bin/osv-scanner"
+          echo "$bin" >> "$GITHUB_PATH"
+
+      - name: Secret scan (Betterleaks)
+        id: secrets
+        continue-on-error: ${{ !inputs.scans-blocking }}
+        env:
+          BASE: ${{ steps.base.outputs.base }}
+        run: |
+          if [ -n "$BASE" ]; then range="$BASE..HEAD"; else range="HEAD"; fi
+          betterleaks git . --no-banner --redact=100 -v --log-opts="$range"
+
+      - name: Dependency scan (osv-scanner)
+        id: deps
+        continue-on-error: ${{ !inputs.scans-blocking }}
+        run: osv-scanner scan source --recursive .
+
+      - name: Report warn-mode scan failures
+        if: ${{ steps.secrets.outcome == 'failure' || steps.deps.outcome == 'failure' }}
+        env:
+          SECRETS: ${{ steps.secrets.outcome }}
+          DEPS: ${{ steps.deps.outcome }}
+        run: |
+          [ "$SECRETS" = "failure" ] && echo "::warning title=Betterleaks (warn mode)::Secret findings in this range. See the step log."
+          [ "$DEPS" = "failure" ] && echo "::warning title=osv-scanner (warn mode)::Vulnerable dependencies found. See the step log."
+          true
+
+      - name: CI duration against budget
+        if: ${{ always() }}
+        env:
+          BUDGET: ${{ inputs.budget-minutes }}
+        run: |
+          secs=$(( $(date +%s) - CI_STARTED_AT ))
+          mins=$(awk -v s="$secs" 'BEGIN { printf "%.1f", s / 60 }')
+          echo "CI duration: ${mins} min (budget ${BUDGET} min)" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$secs" -gt $(( BUDGET * 60 )) ]; then
+            echo "::warning title=CI budget::This run took ${mins} min, budget is ${BUDGET} min."
+          fi

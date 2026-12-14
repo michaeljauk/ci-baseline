@@ -1,0 +1,60 @@
+# ci-baseline
+
+One reusable GitHub Actions workflow and one Renovate preset for pnpm repositories.
+
+## What the workflow runs
+
+One job, so a run pays for one runner start:
+
+1. `pnpm install --frozen-lockfile` with the pnpm store cache and, if `turbo.json` exists, the Turborepo cache.
+2. Blocking checks: the package.json scripts in `checks` (default `typecheck lint test`). With `affected: true` they run
+   as `turbo run <checks> --affected` against the pull request base or the previous push.
+3. Warn-only checks: the scripts in `warn-checks` (default `knip depcruise`). A failure adds a warning, not a red run.
+4. Secret scan with Betterleaks over the new commits, and a dependency scan with osv-scanner. Both binaries are
+   downloaded at a fixed version and checked against a pinned SHA-256. Both warn only until `scans-blocking: true`.
+5. The run time against `budget-minutes` (default 5), shown in the job summary.
+
+A script that a repository does not define is skipped.
+
+## Use it
+
+```yaml
+# .github/workflows/ci.yml
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ci:
+    uses: michaeljauk/ci-baseline/.github/workflows/node-ci.yml@<commit sha> # main
+    with:
+      affected: true # Turborepo repos only
+```
+
+`runs-on` takes JSON, so a self-hosted runner group works too:
+`runs-on: '{"group":"my-runners","labels":["my-label"]}'`.
+
+## Renovate
+
+```json
+{ "extends": ["github>michaeljauk/ci-baseline"] }
+```
+
+The preset waits 3 days after a release, pins actions to commit SHAs, batches updates once a week, and lets security
+fixes through at once. Tool versions in workflow `env` blocks update when they carry a
+`# renovate: datasource=... depName=...` comment.
+
+## Turning a warn-only check into a blocking one
+
+Move the script from `warn-checks` to `checks`, or set `scans-blocking: true`, after two weeks in warn mode with fewer
+than 10 % false positives.
