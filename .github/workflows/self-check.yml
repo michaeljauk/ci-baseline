@@ -26,3 +26,21 @@ jobs:
           ./actionlint -color
       - name: Renovate preset is valid JSON
         run: node -e 'JSON.parse(require("fs").readFileSync("default.json","utf8"))'
+
+  scanner-pins:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Pinned scanner versions match their SHA-256 values (both arches)
+        run: |
+          set -eu
+          v() { sed -n "s/^  $1: //p" .github/workflows/node-ci.yml; }
+          bl=$(v BETTERLEAKS_VERSION); osv=$(v OSV_SCANNER_VERSION)
+          check() { curl -fsSL -o asset "$1"; echo "$2  asset" | sha256sum -c -; }
+          check "https://github.com/betterleaks/betterleaks/releases/download/v$bl/betterleaks_${bl}_linux_x64.tar.gz" "$(v BETTERLEAKS_SHA256_X64)"
+          check "https://github.com/betterleaks/betterleaks/releases/download/v$bl/betterleaks_${bl}_linux_arm64.tar.gz" "$(v BETTERLEAKS_SHA256_ARM64)"
+          check "https://github.com/google/osv-scanner/releases/download/v$osv/osv-scanner_linux_amd64" "$(v OSV_SCANNER_SHA256_AMD64)"
+          check "https://github.com/google/osv-scanner/releases/download/v$osv/osv-scanner_linux_arm64" "$(v OSV_SCANNER_SHA256_ARM64)"

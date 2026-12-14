@@ -14,7 +14,21 @@ One job, so a run pays for one runner start:
    downloaded at a fixed version and checked against a pinned SHA-256. Both warn only until `scans-blocking: true`.
 5. The run time against `budget-minutes` (default 5), shown in the job summary.
 
-A script that a repository does not define is skipped.
+A script that a repository does not define is skipped (with `affected: true`: a task that `turbo.json` does not
+define). If no diff base exists (first push, `workflow_dispatch`), the checks run for all packages. If none of the
+configured checks exists, the run warns.
+
+Warn mode softens findings only. A scan that fails to run (bad range, OSV API outage, failed download) fails the job.
+Betterleaks ignores a repository's `.betterleaks.toml` or `.gitleaks.toml` (safe default for pull requests); only
+`.betterleaksignore` fingerprints apply.
+
+A pull request from a fork never runs on a self-hosted runner: the job is skipped when `runs-on` is not a hosted
+`ubuntu-*` image.
+
+## Updating a scanner
+
+Change the version and both SHA-256 values in `node-ci.yml` together. `self-check.yml` downloads all four assets and
+fails on a mismatch.
 
 ## Use it
 
@@ -51,8 +65,7 @@ jobs:
 ```
 
 The preset waits 3 days after a release, pins actions to commit SHAs, batches updates once a week, and lets security
-fixes through at once. Tool versions in workflow `env` blocks update when they carry a
-`# renovate: datasource=... depName=...` comment.
+fixes through at once.
 
 ## Turning a warn-only check into a blocking one
 
